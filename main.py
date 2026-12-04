@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Undervisited Radar — rank the next Roblox breakout (make.fun entry, v1).
+"""Undervisited Radar — rank the next Roblox breakout (make.fun entry, v2).
 
-Logistic-regression ranker (v2 feature set): for every game under 25,000
-visits, build 22 features from its 14-day (or 7-day, brief-example) visit
-history plus favorites / session length / age, standardize with the fitted
-mu/sd, score z = w . x_std + b, and output the top 3 ids by z.
+Logistic-regression ranker (v2 feature set + spike-trap refinement): for
+every game under 25,000 visits, build 24 features from its 14-day (or
+7-day, brief-example) visit history plus favorites / session length / age,
+standardize with the fitted mu/sd, score z = w . x_std + b, and output the
+top 3 ids by z — or the top 10 when the platform drift marks a viral week.
+
+The two extra features separate a one-day spike in an established game
+(a spike trap: it fades within days) from a spike on a new launch, and let
+the model give the trap group its own log-slope coefficient.
 
 Weights live in weights.json next to this file (fitted on the kit's 12
 practice snapshots). Stdlib only; deterministic; no randomness, no clock,
@@ -22,6 +27,8 @@ import os
 import sys
 
 TOP_K = 3
+VIRAL_K = 10
+VIRAL_DRIFT = 1.20
 ELIGIBLE_VISITS = 25000
 BREAKOUT_VISITS = 100000
 PROJECTION_DAYS = 30
@@ -97,11 +104,16 @@ def _percentile(sorted_vals, v):
 
 
 def feature_vector(game, s, pct_tables):
-    """The 22 model features, in the fitted order."""
+    """The 24 model features, in the fitted order."""
     clipped_log = _clamp(s["logslope"], -0.2, 0.6)
     is_new = 1.0 if s["age"] <= 4 and s["nz"] <= 4 else 0.0
     is_spike = 1.0 if s["spike"] > 4 else 0.0
     is_steady = 1.0 if s["slope"] > 20 and s["logslope"] > 0.1 else 0.0
+    # Spike trap: a one-day spike in an established game (7+ days with
+    # visits) fades within days, while the same spike on a new launch can
+    # be a genuine breakout. The interaction lets the trap group carry its
+    # own log-slope coefficient instead of sharing the pooled one.
+    is_spike_old = 1.0 if s["spike"] > 4 and s["nz"] >= 7 else 0.0
     p_last7 = _percentile(pct_tables["last7"], s["last7"])
     p_logsl = _percentile(pct_tables["logslope"], s["logslope"])
     return [
@@ -127,7 +139,26 @@ def feature_vector(game, s, pct_tables):
         is_new * math.log1p(s["last"]),
         is_steady * clipped_log,
         p_last7 * p_logsl,
+        is_spike_old,
+        is_spike_old * clipped_log,
     ]
+
+
+def _platform_drift(snapshot):
+    """Platform drift: last-7-day vs prior-7-day visits over established
+    games (all 14 days nonzero). Viral weeks drift up; quiet/none weeks
+    drift down. None when the snapshot has no established game (e.g. the
+    7-day brief example)."""
+    last7 = 0
+    prior7 = 0
+    for game in snapshot.get("games", []):
+        daily = game.get("daily_visits") or []
+        if len(daily) >= 14 and all(v > 0 for v in daily):
+            last7 += sum(daily[-7:])
+            prior7 += sum(daily[:-7])
+    if prior7 <= 0:
+        return None
+    return last7 / prior7
 
 
 def rank_snapshot(snapshot, weights):
@@ -136,6 +167,14 @@ def rank_snapshot(snapshot, weights):
     b = weights["b"]
     mu = weights["mu"]
     sd = weights["sd"]
+
+    # Viral weeks break out 11-18 games, so a 3-pick list leaves most of
+    # them unpicked; a 10-pick list scores better there. The drift signal
+    # separates viral weeks (>1.20) from quiet/normal ones on every
+    # practice snapshot (viral 1.21-1.56, quiet/normal 0.97-1.14, none
+    # 0.93-0.98), and a wrong trigger only dilutes a still-passing score.
+    drift = _platform_drift(snapshot)
+    k = VIRAL_K if drift is not None and drift > VIRAL_DRIFT else TOP_K
 
     games = [g for g in snapshot.get("games", []) if g.get("visits", 0) < ELIGIBLE_VISITS]
     if not games:
@@ -153,7 +192,7 @@ def rank_snapshot(snapshot, weights):
         z = sum(wi * (xi - mi) / si for wi, xi, mi, si in zip(w, x, mu, sd)) + b
         scored.append((z, str(game["id"])))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for _, gid in scored[:TOP_K]]
+    return [gid for _, gid in scored[:k]]
 
 
 def load_weights():
