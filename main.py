@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Undervisited Radar — rank the next Roblox breakout (make.fun entry, v2).
+"""Undervisited Radar — rank the next Roblox breakout (make.fun entry, v3).
 
-Logistic-regression ranker (v2 feature set + spike-trap refinement): for
-every game under 25,000 visits, build 24 features from its 14-day (or
-7-day, brief-example) visit history plus favorites / session length / age,
+Logistic-regression ranker (v3 feature set: v2's 24 + 10 need/velocity/
+acceleration features): for every game under 25,000 visits, build 34
+features from its 14-day (or 7-day, brief-example) visit history plus
+favorites / session length / age,
 standardize with the fitted mu/sd, score z = w . x_std + b, and output the
-top 3 ids by z — or the top 10 when the platform drift marks a viral week.
+top ids by z under a week-kind policy: an empty list when the week looks
+like a no-breakout week (platform drift flat on both drift measures), the
+top 10 on a viral week (many fast growers), otherwise the top 3.
 
 The two extra features separate a one-day spike in an established game
 (a spike trap: it fades within days) from a spike on a new launch, and let
@@ -28,7 +31,10 @@ import sys
 
 TOP_K = 3
 VIRAL_K = 10
-VIRAL_DRIFT = 1.20
+NONE_DRIFT_ALL = 1.07
+NONE_DRIFT_V2 = 1.00
+VIRAL_MIN_LS = 60
+VIRAL_MIN_PR = 66
 ELIGIBLE_VISITS = 25000
 BREAKOUT_VISITS = 100000
 PROJECTION_DAYS = 30
@@ -96,6 +102,7 @@ def summarize(game):
         "visits": visits,
         "nz": nz,
         "proj_ratio": proj_ratio,
+        "daily": daily,
     }
 
 
@@ -104,7 +111,7 @@ def _percentile(sorted_vals, v):
 
 
 def feature_vector(game, s, pct_tables):
-    """The 24 model features, in the fitted order."""
+    """The 34 model features, in the fitted order."""
     clipped_log = _clamp(s["logslope"], -0.2, 0.6)
     is_new = 1.0 if s["age"] <= 4 and s["nz"] <= 4 else 0.0
     is_spike = 1.0 if s["spike"] > 4 else 0.0
@@ -116,7 +123,7 @@ def feature_vector(game, s, pct_tables):
     is_spike_old = 1.0 if s["spike"] > 4 and s["nz"] >= 7 else 0.0
     p_last7 = _percentile(pct_tables["last7"], s["last7"])
     p_logsl = _percentile(pct_tables["logslope"], s["logslope"])
-    return [
+    base = [
         math.log1p(s["last7"]),
         math.log1p(s["last3"]),
         clipped_log,
@@ -142,6 +149,34 @@ def feature_vector(game, s, pct_tables):
         is_spike_old,
         is_spike_old * clipped_log,
     ]
+    # The 10 v3 features: need (daily visits still required vs the 100k
+    # breakout line), velocity (recent rate vs 7-day rate), acceleration
+    # (recent vs early log-slope), linear-trend and damped-exponential
+    # projections, and level x growth / favorites x session / spike x age
+    # interactions.
+    need30 = (BREAKOUT_VISITS - s["visits"]) / 30.0
+    daily = s["daily"]
+    n_daily = len(daily)
+    log_daily = [math.log(max(1.0, v) + 1.0) for v in daily]
+    ls_recent = _lin_slope(list(range(7)), log_daily[-7:]) if n_daily >= 7 else s["logslope"]
+    ls_early = _lin_slope(list(range(7)), log_daily[:7]) if n_daily >= 7 else s["logslope"]
+    rate15 = max(0.0, s["last7"] + s["slope"] * 15.0)
+    proj_lin = (s["visits"] + rate15 * 30.0) / float(BREAKOUT_VISITS)
+    r = _clamp(s["logslope"], 0.0, 0.10)
+    fut_damped = s["last3"] * sum(((1.0 + r) * 0.95) ** t for t in range(1, PROJECTION_DAYS + 1))
+    proj_damped = (s["visits"] + fut_damped) / float(BREAKOUT_VISITS)
+    return base + [
+        math.log1p(s["last7"] / max(1.0, need30)),
+        math.log1p(s["last3"] / max(1.0, need30)),
+        math.log1p(rate15 / max(1.0, need30)),
+        math.log1p(max(0.0, proj_lin)),
+        math.log1p(max(0.0, proj_damped)),
+        s["last3"] / (s["last7"] + 1.0),
+        ls_recent - ls_early,
+        s["favr"] * s["sess"] / 30.0,
+        s["spike"] * math.log(max(1, s["age"])),
+        math.log1p(s["last7"]) * clipped_log,
+    ]
 
 
 def _platform_drift(snapshot):
@@ -161,6 +196,43 @@ def _platform_drift(snapshot):
     return last7 / prior7
 
 
+def _drift_all(snapshot):
+    """Platform drift over ALL games: last-7-day vs prior-7-day visits.
+    None when the prior-7-day total is <= 0 (e.g. the 7-day brief
+    example, where daily[-14:-7] is empty for every game)."""
+    last7 = 0
+    prior7 = 0
+    for game in snapshot.get("games", []):
+        daily = game.get("daily_visits") or []
+        last7 += sum(daily[-7:])
+        prior7 += sum(daily[-14:-7])
+    if prior7 <= 0:
+        return None
+    return last7 / prior7
+
+
+def _detect_kind(snapshot, summaries):
+    """Week kind from observable snapshot signals: "none" | "viral" | "other".
+
+    "none" is checked first: both drift measures flat (drift over all
+    games < 1.07 and drift over established games < 1.00) means a
+    no-breakout week, so the entry outputs an empty list and banks the
+    no-breakout points instead of scoring 0 on a doomed list. "viral"
+    needs many fast growers (60+ eligible games with log-slope > 0.15
+    and 66+ with a 30-day projection over the breakout line). Anything
+    else is "other"."""
+    drift_all = _drift_all(snapshot)
+    drift_v2 = _platform_drift(snapshot)
+    n_ls = sum(1 for s in summaries if s["logslope"] > 0.15)
+    n_pr = sum(1 for s in summaries if s["proj_ratio"] > 1)
+    if drift_all is not None and drift_all < NONE_DRIFT_ALL \
+            and drift_v2 is not None and drift_v2 < NONE_DRIFT_V2:
+        return "none"
+    if n_ls >= VIRAL_MIN_LS and n_pr >= VIRAL_MIN_PR:
+        return "viral"
+    return "other"
+
+
 def rank_snapshot(snapshot, weights):
     """Return the top-K eligible game ids by model score (descending)."""
     w = weights["w"]
@@ -168,18 +240,20 @@ def rank_snapshot(snapshot, weights):
     mu = weights["mu"]
     sd = weights["sd"]
 
-    # Viral weeks break out 11-18 games, so a 3-pick list leaves most of
-    # them unpicked; a 10-pick list scores better there. The drift signal
-    # separates viral weeks (>1.20) from quiet/normal ones on every
-    # practice snapshot (viral 1.21-1.56, quiet/normal 0.97-1.14, none
-    # 0.93-0.98), and a wrong trigger only dilutes a still-passing score.
-    drift = _platform_drift(snapshot)
-    k = VIRAL_K if drift is not None and drift > VIRAL_DRIFT else TOP_K
-
     games = [g for g in snapshot.get("games", []) if g.get("visits", 0) < ELIGIBLE_VISITS]
     if not games:
         return []
     summaries = [summarize(g) for g in games]
+
+    # Week-kind list length: an empty list on a no-breakout week (v2
+    # always output picks and scored 0 on both hidden none-weeks, worth
+    # 10 points); a 10-pick list on a viral week, where top-3 can never
+    # clear the bar; top 3 otherwise, where short lists score best.
+    kind = _detect_kind(snapshot, summaries)
+    if kind == "none":
+        return []
+    k = VIRAL_K if kind == "viral" else TOP_K
+
     pct_tables = {
         "last7": sorted(s["last7"] for s in summaries),
         "logslope": sorted(s["logslope"] for s in summaries),
